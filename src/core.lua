@@ -76,9 +76,15 @@ local yt = {}
 ---@class yt.Options
 ---@field cacheDir string? # Where solved players are kept between runs; memory only without one
 
+---@class yt.FormatSource
+---@field id string # Video id to refresh the player response for
+---@field client string # The innertube client that produced the format
+---@field clientIndex number # Its index in `Innertube.clients`
+
 ---@class yt.Downloader
 ---@field solver yt.Solver
 ---@field visitor string?
+---@field sources table<yt.Format, yt.FormatSource>
 ---@field info fun(self: yt.Downloader, input: string): yt.Info?, string?
 ---@field download fun(self: yt.Downloader, format: yt.Format, path: string, onProgress: fun(received: number, total: number?)?): boolean, string?
 ---@field downloadAudio fun(self: yt.Downloader, input: string, dir: string, container: string?, onProgress: fun(received: number, total: number?)?): string?, string?, yt.Info?, yt.Format?
@@ -93,7 +99,7 @@ Downloader.__index = Downloader
 ---@return yt.Downloader
 function yt.new(opts)
 	opts = opts or {}
-	return setmetatable({ solver = Solver.new(opts.cacheDir), visitor = nil }, Downloader)
+	return setmetatable({ solver = Solver.new(opts.cacheDir), visitor = nil, sources = {} }, Downloader)
 end
 
 --- The 11-character id in a watch, share, shorts, embed or music URL, or an id on its own.
@@ -228,6 +234,54 @@ local function solveFormats(solver, player, raws)
 	return true
 end
 
+--- Audio formats of one client for `id`, solving its URL challenges. Registers each format so
+--- `download` can refetch a fresh URL for the same itag/container if a download gets a 403.
+---@param id string
+---@param client yt.Client
+---@param clientIndex number # Its index in `Innertube.clients`
+---@return yt.PlayerResponse? response
+---@return yt.Format[]? formats
+---@return string? err
+function Downloader:formatsFromClient(id, client, clientIndex)
+	local player, err
+	if client.js then player, err = self.solver:player() end
+
+	---@type yt.PlayerResponse?
+	local response
+	if not client.js or player ~= nil then
+		response, err = Innertube.player(client, id, self.visitor --[[@as string]], player and player.sts)
+	end
+	if response == nil then return nil, nil, err end
+
+	local playability = response.playabilityStatus or {}
+	if playability.status ~= "OK" then
+		return nil, nil, tostring(playability.status) .. ": " .. tostring(playability.reason)
+	end
+
+	local raws = audioFormats(response, client)
+	local ciphered = false
+	for _, raw in ipairs(raws) do ciphered = ciphered or raw.s ~= nil or raw.n ~= nil end
+
+	local ok = true
+	if ciphered and player == nil then
+		ok, err = false, "challenged URLs from a client without a player"
+	elseif ciphered then
+		ok, err = solveFormats(self.solver, player --[[@as yt.Player]], raws)
+	elseif #raws == 0 then
+		ok, err = false, "no audio formats"
+	end
+	if not ok then return nil, nil, err end
+
+	local formats = {}
+	local availableAt = os.time() + 1 + Innertube.adWait(response)
+	for i, raw in ipairs(raws) do
+		raw.format.availableAt = availableAt
+		self.sources[raw.format] = { id = id, client = client.key, clientIndex = clientIndex }
+		formats[i] = raw.format
+	end
+	return response, formats, nil
+end
+
 --- A video's metadata and audio formats, trying each client in `Innertube.clients` until one
 --- answers with formats.
 ---@param input string # A URL or a video id
@@ -237,78 +291,41 @@ function Downloader:info(input)
 	local id = yt.videoId(input)
 	if id == nil then return nil, "not a YouTube video: " .. input end
 
-	if self.visitor == nil then
-		local visitor, err = Innertube.visitorData()
-		if visitor == nil then return nil, err end
-		self.visitor = visitor
-	end
+	local visitor, visitorErr = self:visitorData()
+	if visitor == nil then return nil, visitorErr end
 
 	local failures = {}
-	for _, client in ipairs(Innertube.clients) do
-		local player, err
-		if client.js then player, err = self.solver:player() end
-
-		---@type yt.PlayerResponse?
-		local response
-		if not client.js or player ~= nil then
-			response, err = Innertube.player(client,  id,  self.visitor --[[@as string]],  player and player.sts )
-		end
-
-		if response ~= nil then
-			local playability = response.playabilityStatus or {}
-			if playability.status ~= "OK" then
-				err = tostring(playability.status) .. ": " .. tostring(playability.reason)
-			else
-				local raws = audioFormats(response, client)
-				local ciphered = false
-				for _, raw in ipairs(raws) do ciphered = ciphered or raw.s ~= nil or raw.n ~= nil end
-
-				local ok = true
-				if ciphered and player == nil then
-					ok, err = false, "challenged URLs from a client without a player"
-				elseif ciphered then
-					ok, err = solveFormats(self.solver,  player --[[@as yt.Player]],  raws )
-				elseif #raws == 0 then
-					ok, err = false, "no audio formats"
-				end
-
-				if ok then
-					local fields = Innertube.parseVideoInfo(response)
-					if fields.uploadDate == nil or fields.title == nil or fields.author == nil or fields.description == nil then
-						local metadata = Innertube.metadata(id, self.visitor --[[@as string]] )
-						if metadata ~= nil then
-							local extra = Innertube.parseVideoInfo(metadata)
-							fields.title = fields.title or extra.title
-							fields.author = fields.author or extra.author
-							fields.channel = fields.channel or extra.channel
-							fields.description = fields.description or extra.description
-							fields.uploadDate = fields.uploadDate or extra.uploadDate
-							fields.thumbnail = fields.thumbnail or extra.thumbnail
-							fields.music = fields.music or extra.music
-							fields.duration = fields.duration or extra.duration
-						end
-					end
-					local formats = {}
-					local availableAt = os.time() + 1 + Innertube.adWait(response)
-					for i, raw in ipairs(raws) do
-						raw.format.availableAt = availableAt
-						formats[i] = raw.format
-					end
-					return {
-						id = id,
-						title = fields.title,
-						author = fields.author,
-						channel = fields.channel,
-						duration = fields.duration,
-						description = fields.description,
-						uploadDate = fields.uploadDate,
-						thumbnail = fields.thumbnail,
-						music = fields.music,
-						client = client.key,
-						formats = formats
-					}
+	for clientIndex, client in ipairs(Innertube.clients) do
+		local response, formats, err = self:formatsFromClient(id, client, clientIndex)
+		if response ~= nil and formats ~= nil then
+			local fields = Innertube.parseVideoInfo(response)
+			if fields.uploadDate == nil or fields.title == nil or fields.author == nil or fields.description == nil then
+				local metadata = Innertube.metadata(id, self.visitor --[[@as string]] )
+				if metadata ~= nil then
+					local extra = Innertube.parseVideoInfo(metadata)
+					fields.title = fields.title or extra.title
+					fields.author = fields.author or extra.author
+					fields.channel = fields.channel or extra.channel
+					fields.description = fields.description or extra.description
+					fields.uploadDate = fields.uploadDate or extra.uploadDate
+					fields.thumbnail = fields.thumbnail or extra.thumbnail
+					fields.music = fields.music or extra.music
+					fields.duration = fields.duration or extra.duration
 				end
 			end
+			return {
+				id = id,
+				title = fields.title,
+				author = fields.author,
+				channel = fields.channel,
+				duration = fields.duration,
+				description = fields.description,
+				uploadDate = fields.uploadDate,
+				thumbnail = fields.thumbnail,
+				music = fields.music,
+				client = client.key,
+				formats = formats
+			}
 		end
 		failures[#failures + 1] = client.key .. ": " .. tostring(err)
 	end
@@ -351,7 +368,9 @@ end
 
 --- Downloads `format` and remuxes it into `path`: AAC becomes a progressive MP4 and Opus becomes
 --- Ogg Opus (so an Opus path should end in `.opus`). Nothing is left at `path` unless the whole
---- stream arrived and remuxed. Waits first when the format is not available yet.
+--- stream arrived and remuxed. A 403/410 from the stream URL refreshes the player response and
+--- resumes the bytes already written (restarting if the range is no longer valid), moving to the
+--- next innertube client if the current client's fresh URLs keep failing.
 ---@param format yt.Format
 ---@param path string
 ---@param onProgress fun(received: number, total: number?)?
@@ -364,14 +383,143 @@ function Downloader:download(format, path, onProgress)
 	local isMp4 = format.container == "m4a"
 	local rawPath = hiddenDownloadPath(path, "raw", isMp4 and ".m4a" or ".webm")
 	local part = Http.partialPath(path)
-	local ok, err = Http.downloadTo(
-		format.url,
-		rawPath,
-		{ ["User-Agent"] = format.userAgent },
-		format.size,
-		onProgress
-	)
-	if not ok then return false, err end
+	local source = self.sources[format]
+
+	local tried = {} ---@type string[]
+	local triedSet = {} ---@type table<string, boolean>
+	local failures = {} ---@type string[]
+	local function recordTried(key)
+		if not triedSet[key] then
+			triedSet[key] = true
+			tried[#tried + 1] = key
+		end
+	end
+	local function failureMessage(lastErr)
+		if #failures > 0 then
+			return "download failed after trying " .. table.concat(tried, ", ") .. ": " .. table.concat(failures, "; ")
+		end
+		return "download failed after trying " .. table.concat(tried, ", ") .. ": " .. tostring(lastErr or "unknown error")
+	end
+	local function cleanup()
+		fs.delete(rawPath)
+		fs.delete(part)
+	end
+
+	local currentFormat = format
+	local clientIndex = source and source.clientIndex or 1
+	local currentClientKey = source and source.client or "unknown"
+	recordTried(currentClientKey)
+	local urlsUsedForClient = 0
+	local received = 0
+	local attempts = 0
+	local maxAttempts = #Innertube.clients * 3
+	local restartedCurrentFormat = false
+
+	---@param old yt.Format
+	---@param fresh yt.Format
+	---@param bytes number
+	---@return boolean
+	local function canResume(old, fresh, bytes)
+		if bytes <= 0 then return false end
+		if fresh.size ~= nil then
+			if bytes >= fresh.size then return false end
+			if old.size ~= nil and old.size ~= fresh.size then return false end
+			return true
+		end
+		return old.size == nil
+	end
+
+	---@param index number
+	---@return yt.Format? fresh
+	---@return string? err
+	local function refetch(index)
+		if source == nil then return nil, "format has no video source to refresh" end
+		local client = Innertube.clients[index]
+		if client == nil then return nil, "no YouTube client at index " .. index end
+		local visitor, visitorErr = self:visitorData()
+		if visitor == nil then return nil, visitorErr end
+		recordTried(client.key)
+		local response, formats, err = self:formatsFromClient(source.id, client, index)
+		if response == nil or formats == nil then
+			return nil, client.key .. ": " .. tostring(err)
+		end
+		for _, candidate in ipairs(formats) do
+			if candidate.itag == format.itag and candidate.container == format.container then
+				local waitSeconds = candidate.availableAt - os.time()
+				if waitSeconds > 0 then sleep(waitSeconds) end
+				return candidate, nil
+			end
+		end
+		return nil, client.key .. ": no itag " .. tostring(format.itag) .. " in " .. format.container
+	end
+
+	while true do
+		attempts += 1
+		if attempts > maxAttempts then
+			cleanup()
+			return false, failureMessage("too many download attempts")
+		end
+		urlsUsedForClient += 1
+		local startAt = received
+		local ok, err, status, got = Http.downloadTo(
+			currentFormat.url,
+			rawPath,
+			{ ["User-Agent"] = currentFormat.userAgent },
+			currentFormat.size,
+			onProgress,
+			{ startOffset = startAt, keepPartial = true }
+		)
+		if ok then break end
+		received = got or received
+
+		if status == 403 or status == 410 then
+			failures[#failures + 1] = currentClientKey .. ": " .. tostring(err)
+			local fresh = nil ---@type yt.Format?
+			local freshErr = nil ---@type string?
+			local foundIndex = nil ---@type number?
+			if urlsUsedForClient < 2 then
+				fresh, freshErr = refetch(clientIndex)
+				if fresh ~= nil then foundIndex = clientIndex end
+			end
+			if fresh == nil then
+				if freshErr ~= nil then failures[#failures + 1] = freshErr end
+				local index = clientIndex + 1
+				while index <= #Innertube.clients do
+					fresh, freshErr = refetch(index)
+					if fresh ~= nil then
+						foundIndex = index
+						break
+					end
+					if freshErr ~= nil then failures[#failures + 1] = freshErr end
+					index += 1
+				end
+			end
+			if fresh == nil or foundIndex == nil then
+				cleanup()
+				return false, failureMessage(err)
+			end
+			local oldFormat = currentFormat
+			currentFormat = fresh
+			if foundIndex ~= clientIndex then
+				clientIndex = foundIndex
+				urlsUsedForClient = 0
+				local nextClient = Innertube.clients[clientIndex]
+				currentClientKey = nextClient and nextClient.key or "unknown"
+				recordTried(currentClientKey)
+			end
+			if received > 0 and not canResume(oldFormat, fresh, received) then received = 0 end
+			restartedCurrentFormat = false
+		elseif startAt > 0 and not restartedCurrentFormat
+			and (status == 416 or (err ~= nil and err:find("^expected ")))
+		then
+			-- The refreshed URL did not accept the existing range; start this URL over.
+			received = 0
+			restartedCurrentFormat = true
+		else
+			cleanup()
+			return false, failureMessage(err)
+		end
+	end
 
 	local remuxed, remuxErr
 	if isMp4 then
@@ -380,8 +528,7 @@ function Downloader:download(format, path, onProgress)
 		remuxed, remuxErr = Ogg.fromWebm(rawPath, part)
 	end
 	if not remuxed then
-		fs.delete(rawPath)
-		fs.delete(part)
+		cleanup()
 		return false, remuxErr or "could not remux the audio"
 	end
 

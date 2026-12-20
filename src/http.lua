@@ -35,11 +35,12 @@ end
 ---@param body string?
 ---@return string? body
 ---@return string? err
+---@return number? status
 local function send(method, url, headers, body)
 	local res, err = curl.request({ url = url, method = method, headers = headers, body = body, timeout = TIMEOUT })
-	if res == nil then return nil, err or "request failed" end
-	if res.status < 200 or res.status >= 300 then return nil, "HTTP " .. res.status .. " from " .. url end
-	return res.body
+	if res == nil then return nil, err or "request failed", nil end
+	if res.status < 200 or res.status >= 300 then return nil, "HTTP " .. res.status .. " from " .. url, res.status end
+	return res.body, nil, res.status
 end
 jit.off(send)
 
@@ -60,19 +61,30 @@ function Http.post(url, body, headers)
 	return send("POST", url, headers, body)
 end
 
---- Downloads `url` in `CHUNK`-sized ranges into `path`, leaving no file at `path` when a range
---- fails. `total` is the size the server reported, when it did; without one the download stops at
---- the first short range.
+---@class yt.HttpDownloadOptions
+---@field startOffset number? # Bytes already in `path`; the download appends from here
+---@field keepPartial boolean? # Keep `path` on HTTP 403/410 so a fresh stream URL can resume it
+
+--- Downloads `url` in `CHUNK`-sized ranges into `path`. Without `opts.keepPartial`, no file is left
+--- at `path` when a range fails. `total` is the size the server reported, when it did; without one
+--- the download stops at the first short range. Returns the HTTP status and the byte count written
+--- so a caller can decide whether a failed stream URL can be refreshed and resumed.
 ---@param url string
 ---@param path string
 ---@param headers table<string, string>?
 ---@param total number?
 ---@param onProgress fun(received: number, total: number?)?
+---@param opts yt.HttpDownloadOptions?
 ---@return boolean ok
 ---@return string? err
-function Http.downloadTo(url, path, headers, total, onProgress)
-	local file, openErr = io.open(path, "wb")
-	if file == nil then return false, openErr end
+---@return number? status
+---@return number? received
+function Http.downloadTo(url, path, headers, total, onProgress, opts)
+	opts = opts or {}
+	local startOffset = opts.startOffset or 0
+	local keepPartial = opts.keepPartial == true
+	local file, openErr = io.open(path, startOffset > 0 and "ab" or "wb")
+	if file == nil then return false, openErr, nil, startOffset end
 
 	local open = true
 	local function closeFile()
@@ -80,22 +92,24 @@ function Http.downloadTo(url, path, headers, total, onProgress)
 		open = false
 		return file:close()
 	end
-	local function fail(err)
+	local received = startOffset
+	local function fail(err, status)
 		closeFile()
-		fs.delete(path)
-		return false, err
+		-- A fresh signed URL can resume the bytes already written after a 403/410.
+		local keep = keepPartial and (status == 403 or status == 410)
+		if not keep then fs.delete(path) end
+		return false, err, status, received
 	end
 
-	local ok, completed, failed = pcall(function()
-		local received = 0
+	local ok, completed, failed, failedStatus, failedReceived = pcall(function()
 		while total == nil or received < total do
 			local last = received + CHUNK - 1
 			if total ~= nil and last >= total then last = total - 1 end
 			local sep = url:find("?", 1, true) and "&" or "?"
-			local body, err = send("GET", url .. sep .. "range=" .. received .. "-" .. last, headers)
-			if body == nil then return fail(err) end
+			local body, err, status = send("GET", url .. sep .. "range=" .. received .. "-" .. last, headers)
+			if body == nil then return fail(err, status) end
 			if total ~= nil and #body ~= last - received + 1 then
-				return fail(string.format("expected %d bytes at %d, got %d", last - received + 1, received, #body))
+				return fail(string.format("expected %d bytes at %d, got %d", last - received + 1, received, #body), nil)
 			end
 
 			local wrote, writeErr = file:write(body)
@@ -111,14 +125,14 @@ function Http.downloadTo(url, path, headers, total, onProgress)
 		fs.delete(path)
 		error(completed, 0)
 	end
-	if not completed then return false, failed end
+	if not completed then return false, failed, failedStatus, failedReceived end
 
 	local closed, closeErr = closeFile()
 	if not closed then
 		fs.delete(path)
-		return false, closeErr or "could not finish writing the download"
+		return false, closeErr or "could not finish writing the download", nil, received
 	end
-	return true
+	return true, nil, nil, received
 end
 jit.off(Http.downloadTo)
 

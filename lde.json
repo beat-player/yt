@@ -1,6 +1,6 @@
 {
 	"name": "yt",
-	"version": "0.2.0",
+	"version": "0.2.1",
 	"description": "Downloads audio from YouTube, solving its player challenges with QuickJS.",
 	"authors": ["David Cruz <david@bycruz.dev>"],
 	"dependencies": {
