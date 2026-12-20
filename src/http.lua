@@ -16,6 +16,19 @@ local TIMEOUT = 60
 
 jit.off(curl.request)
 
+--- The hidden temporary file a download writes before moving it into place. Android's scoped
+--- storage only lets an app create a file in a shared media folder with that folder's media
+--- extension, and the leading dot keeps scanners from ingesting a half-written file.
+---@param path string
+---@return string
+function Http.partialPath(path)
+	local dir, base = path:match("^(.*[/\\])([^/\\]+)$")
+	if dir == nil then dir, base = "", path end
+	local stem, ext = base:match("^(.+)(%.[^%.]+)$")
+	if stem == nil or stem == "" then stem, ext = base, "" end
+	return dir .. "." .. stem .. ".part" .. ext
+end
+
 ---@param method "GET"|"POST"
 ---@param url string
 ---@param headers table<string, string>?
@@ -47,9 +60,10 @@ function Http.post(url, body, headers)
 	return send("POST", url, headers, body)
 end
 
---- Downloads `url` to `path` in `CHUNK`-sized ranges. The bytes go to `<path>.part`, which is moved
---- into place only once every range has arrived. `total` is the size YouTube reported, when it
---- did; without one the download stops at the first short range.
+--- Downloads `url` to `path` in `CHUNK`-sized ranges. The bytes go to the hidden temporary file
+--- `Http.partialPath(path)`, which is moved into place only once every range has arrived. `total`
+--- is the size YouTube reported, when it did; without one the download stops at the first short
+--- range.
 ---@param url string
 ---@param path string
 ---@param headers table<string, string>?
@@ -58,34 +72,54 @@ end
 ---@return boolean ok
 ---@return string? err
 function Http.download(url, path, headers, total, onProgress)
-	local part = path .. ".part"
+	local part = Http.partialPath(path)
 	local file, openErr = io.open(part, "wb")
 	if file == nil then return false, openErr end
 
-	local received = 0
+	local open = true
+	local function closeFile()
+		if not open then return true end
+		open = false
+		return file:close()
+	end
 	local function fail(err)
-		file:close()
+		closeFile()
 		fs.delete(part)
 		return false, err
 	end
 
-	while total == nil or received < total do
-		local last = received + CHUNK - 1
-		if total ~= nil and last >= total then last = total - 1 end
-		local sep = url:find("?", 1, true) and "&" or "?"
-		local body, err = send("GET", url .. sep .. "range=" .. received .. "-" .. last, headers)
-		if body == nil then return fail(err) end
-		if total ~= nil and #body ~= last - received + 1 then
-			return fail(string.format("expected %d bytes at %d, got %d", last - received + 1, received, #body))
+	local ok, completed, failed = pcall(function()
+		local received = 0
+		while total == nil or received < total do
+			local last = received + CHUNK - 1
+			if total ~= nil and last >= total then last = total - 1 end
+			local sep = url:find("?", 1, true) and "&" or "?"
+			local body, err = send("GET", url .. sep .. "range=" .. received .. "-" .. last, headers)
+			if body == nil then return fail(err) end
+			if total ~= nil and #body ~= last - received + 1 then
+				return fail(string.format("expected %d bytes at %d, got %d", last - received + 1, received, #body))
+			end
+
+			local wrote, writeErr = file:write(body)
+			if not wrote then return fail(writeErr or "could not write the download") end
+			received = received + #body
+			if onProgress ~= nil then onProgress(received, total) end
+			if total == nil and #body < CHUNK then break end
 		end
-
-		file:write(body)
-		received = received + #body
-		if onProgress ~= nil then onProgress(received, total) end
-		if total == nil and #body < CHUNK then break end
+		return true
+	end)
+	if not ok then
+		closeFile()
+		fs.delete(part)
+		error(completed, 0)
 	end
+	if not completed then return false, failed end
 
-	file:close()
+	local closed, closeErr = closeFile()
+	if not closed then
+		fs.delete(part)
+		return false, closeErr or "could not finish writing the download"
+	end
 	if not fs.move(part, path) then
 		fs.delete(part)
 		return false, "could not move the download to " .. path
