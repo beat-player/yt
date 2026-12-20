@@ -1,0 +1,45 @@
+{
+  "adBreakHeartbeatParams": "Q0FBJTNE",
+  "trackingParams": "CAAQu2kiEwj1ts6Y7eKYAxWE1y0AHYqIKTjKAQS6rY8n",
+  "videoDetails": {
+    "videoId": "EHdNOey7cmU",
+    "isTvfilmVideo": false,
+    "isLiveContent": false,
+    "isUnpluggedCorpus": false,
+    "isPrivate": false,
+    "shortDescription": "In this lecture we dive deeper to understand the run time calls and mechanics of corouitine suspension and resumption and the roles that awaiters and awaitables play",
+    "author": "Mastering Modern CPP Features",
+    "isCrawlable": true,
+    "isOwnerViewing": false,
+    "thumbnail": {
+      "thumbnails": [
+        {
+          "height": 180,
+          "url": "https://i.ytimg.com/vi/EHdNOey7cmU/mqdefault.jpg?sqp=-oaymwEmCMACELQB8quKqQMa8AEB-AH-CYAC0AWKAgwIABABGH8gIigTMA8=&rs=AOn4CLCwi8x1pA4WnVN8ET9PsMDa-aTHIA",
+          "width": 320
+        },
+        {
+          "height": 720,
+          "url": "https://i.ytimg.com/vi/EHdNOey7cmU/hq720.jpg?sqp=-oaymwEmCIAKENAF8quKqQMa8AEB-AH-CYAC0AWKAgwIABABGH8gIigTMA8=&rs=AOn4CLAt6SEeX5m9XSFVT3gDG-MKTxRiww",
+          "width": 1280
+        }
+      ]
+    },
+    "allowRatings": true,
+    "viewCount": "624",
+    "keywords": [
+      "Cpp 20",
+      "C++20",
+      "Modern Cpp",
+      "Modern C++",
+      "Coroutines"
+    ],
+    "lengthSeconds": "431",
+    "channelId": "UCITUBa1OVUC2oc-w3u33leg",
+    "title": "14-Coroutine: awaitable awaiters"
+  },
+  "playabilityStatus": {
+    "reason": "This video is not available",
+    "status": "UNPLAYABLE"
+  }
+}

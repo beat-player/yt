@@ -87,9 +87,10 @@ local yt = {}
 ---@field visitor string?
 ---@field sources table<yt.Format, yt.FormatSource>
 ---@field tempDir string?
----@field info fun(self: yt.Downloader, input: string): yt.Info?, string?
----@field download fun(self: yt.Downloader, format: yt.Format, path: string, onProgress: fun(received: number, total: number?)?): boolean, string?
----@field downloadAudio fun(self: yt.Downloader, input: string, dir: string, container: string?, onProgress: fun(received: number, total: number?)?): string?, string?, yt.Info?, yt.Format?
+---@field info fun(self: yt.Downloader, input: string): yt.Info?, string?, yt.ErrorKind?
+---@field availability fun(self: yt.Downloader, input: string): yt.ErrorKind|"ok", string?
+---@field download fun(self: yt.Downloader, format: yt.Format, path: string, onProgress: fun(received: number, total: number?)?): boolean, string?, yt.ErrorKind?
+---@field downloadAudio fun(self: yt.Downloader, input: string, dir: string, container: string?, onProgress: fun(received: number, total: number?)?): string?, string?, yt.Info?, yt.Format?, yt.ErrorKind?
 ---@field search fun(self: yt.Downloader, query: string, opts: yt.SearchOptions?): yt.SearchResult?, string?
 ---@field playlist fun(self: yt.Downloader, input: string): yt.Playlist?, string?
 ---@field thumbnail fun(self: yt.Downloader, url: string, path: string): boolean, string?
@@ -236,6 +237,13 @@ local function solveFormats(solver, player, raws)
 	return true
 end
 
+---@param err string?
+---@return yt.ErrorKind
+local function httpErrorKind(err)
+	if type(err) == "string" and err:find("HTTP ", 1, true) ~= nil then return "http" end
+	return "unknown"
+end
+
 --- Audio formats of one client for `id`, solving its URL challenges. Registers each format so
 --- `download` can refetch a fresh URL for the same itag/container if a download gets a 403.
 ---@param id string
@@ -244,6 +252,7 @@ end
 ---@return yt.PlayerResponse? response
 ---@return yt.Format[]? formats
 ---@return string? err
+---@return yt.ErrorKind? kind
 function Downloader:formatsFromClient(id, client, clientIndex)
 	local player, err
 	if client.js then player, err = self.solver:player() end
@@ -253,11 +262,12 @@ function Downloader:formatsFromClient(id, client, clientIndex)
 	if not client.js or player ~= nil then
 		response, err = Innertube.player(client, id, self.visitor --[[@as string]], player and player.sts)
 	end
-	if response == nil then return nil, nil, err end
+	if response == nil then return nil, nil, err, httpErrorKind(err) end
 
 	local playability = response.playabilityStatus or {}
-	if playability.status ~= "OK" then
-		return nil, nil, tostring(playability.status) .. ": " .. tostring(playability.reason)
+	local kind = Innertube.playabilityKind(playability)
+	if kind ~= nil then
+		return nil, nil, tostring(playability.status) .. ": " .. tostring(playability.reason), kind
 	end
 
 	local raws = audioFormats(response, client)
@@ -272,7 +282,7 @@ function Downloader:formatsFromClient(id, client, clientIndex)
 	elseif #raws == 0 then
 		ok, err = false, "no audio formats"
 	end
-	if not ok then return nil, nil, err end
+	if not ok then return nil, nil, err, "unknown" end
 
 	local formats = {}
 	local availableAt = os.time() + 1 + Innertube.adWait(response)
@@ -281,24 +291,31 @@ function Downloader:formatsFromClient(id, client, clientIndex)
 		self.sources[raw.format] = { id = id, client = client.key, clientIndex = clientIndex }
 		formats[i] = raw.format
 	end
-	return response, formats, nil
+	return response, formats, nil, nil
 end
+
+-- When clients disagree, the most specific refusal wins: an age gate or a private video says more
+-- than one client's generic "unplayable", and a bot check matters more than a transport error.
+---@type yt.ErrorKind[]
+local ERROR_KIND_ORDER = { "age_restricted", "private", "bot_check", "unavailable", "http" }
 
 --- A video's metadata and audio formats, trying each client in `Innertube.clients` until one
 --- answers with formats.
 ---@param input string # A URL or a video id
 ---@return yt.Info? info
 ---@return string? err
+---@return yt.ErrorKind? kind
 function Downloader:info(input)
 	local id = yt.videoId(input)
-	if id == nil then return nil, "not a YouTube video: " .. input end
+	if id == nil then return nil, "not a YouTube video: " .. input, "unknown" end
 
 	local visitor, visitorErr = self:visitorData()
-	if visitor == nil then return nil, visitorErr end
+	if visitor == nil then return nil, visitorErr, httpErrorKind(visitorErr) end
 
 	local failures = {}
+	local kinds = {} ---@type table<yt.ErrorKind, boolean>
 	for clientIndex, client in ipairs(Innertube.clients) do
-		local response, formats, err = self:formatsFromClient(id, client, clientIndex)
+		local response, formats, err, kind = self:formatsFromClient(id, client, clientIndex)
 		if response ~= nil and formats ~= nil then
 			local fields = Innertube.parseVideoInfo(response)
 			if fields.uploadDate == nil or fields.title == nil or fields.author == nil or fields.description == nil then
@@ -330,9 +347,36 @@ function Downloader:info(input)
 			}
 		end
 		failures[#failures + 1] = client.key .. ": " .. tostring(err)
+		kinds[kind or "unknown"] = true
 	end
 
-	return nil, table.concat(failures, "; ")
+	local kind = "unknown" ---@type yt.ErrorKind
+	for _, candidate in ipairs(ERROR_KIND_ORDER) do
+		if kinds[candidate] then
+			kind = candidate
+			break
+		end
+	end
+	return nil, table.concat(failures, "; "), kind
+end
+
+--- Whether a video can play, from one player request to the first client and without solving
+--- anything, so a playlist preview can mark age-restricted, private and removed videos cheaply.
+--- Returns "ok", or the structured kind of the refusal.
+---@param input string
+---@return yt.ErrorKind|"ok" kind
+---@return string? err
+function Downloader:availability(input)
+	local id = yt.videoId(input)
+	if id == nil then return "unknown", "not a YouTube video: " .. input end
+	local visitor, visitorErr = self:visitorData()
+	if visitor == nil then return httpErrorKind(visitorErr), visitorErr end
+	local response, err = Innertube.player(Innertube.clients[1], id, visitor)
+	if response == nil then return httpErrorKind(err), err end
+	local playability = response.playabilityStatus or {}
+	local kind = Innertube.playabilityKind(playability)
+	if kind == nil then return "ok" end
+	return kind, tostring(playability.status) .. ": " .. tostring(playability.reason)
 end
 
 --- The format with the highest bitrate, skipping range-compressed copies. `container` limits it to
@@ -378,6 +422,7 @@ end
 ---@param onProgress fun(received: number, total: number?)?
 ---@return boolean ok
 ---@return string? err
+---@return yt.ErrorKind? kind
 function Downloader:download(format, path, onProgress)
 	local wait = format.availableAt - os.time()
 	if wait > 0 then sleep(wait) end
@@ -424,6 +469,7 @@ function Downloader:download(format, path, onProgress)
 	local attempts = 0
 	local maxAttempts = #Innertube.clients * 3
 	local restartedCurrentFormat = false
+	local lastKind = nil ---@type yt.ErrorKind?
 
 	---@param old yt.Format
 	---@param fresh yt.Format
@@ -442,32 +488,33 @@ function Downloader:download(format, path, onProgress)
 	---@param index number
 	---@return yt.Format? fresh
 	---@return string? err
+	---@return yt.ErrorKind? kind
 	local function refetch(index)
-		if source == nil then return nil, "format has no video source to refresh" end
+		if source == nil then return nil, "format has no video source to refresh", nil end
 		local client = Innertube.clients[index]
-		if client == nil then return nil, "no YouTube client at index " .. index end
+		if client == nil then return nil, "no YouTube client at index " .. index, nil end
 		local visitor, visitorErr = self:visitorData()
-		if visitor == nil then return nil, visitorErr end
+		if visitor == nil then return nil, visitorErr, httpErrorKind(visitorErr) end
 		recordTried(client.key)
-		local response, formats, err = self:formatsFromClient(source.id, client, index)
+		local response, formats, err, kind = self:formatsFromClient(source.id, client, index)
 		if response == nil or formats == nil then
-			return nil, client.key .. ": " .. tostring(err)
+			return nil, client.key .. ": " .. tostring(err), kind or "unknown"
 		end
 		for _, candidate in ipairs(formats) do
 			if candidate.itag == format.itag and candidate.container == format.container then
 				local waitSeconds = candidate.availableAt - os.time()
 				if waitSeconds > 0 then sleep(waitSeconds) end
-				return candidate, nil
+				return candidate, nil, nil
 			end
 		end
-		return nil, client.key .. ": no itag " .. tostring(format.itag) .. " in " .. format.container
+		return nil, client.key .. ": no itag " .. tostring(format.itag) .. " in " .. format.container, "unknown"
 	end
 
 	while true do
 		attempts += 1
 		if attempts > maxAttempts then
 			cleanup()
-			return false, failureMessage("too many download attempts")
+			return false, failureMessage("too many download attempts"), lastKind or "unknown"
 		end
 		urlsUsedForClient += 1
 		local startAt = received
@@ -481,32 +528,36 @@ function Downloader:download(format, path, onProgress)
 		)
 		if ok then break end
 		received = got or received
+		if status ~= nil then lastKind = "http" end
 
 		if status == 403 or status == 410 then
 			failures[#failures + 1] = currentClientKey .. ": " .. tostring(err)
 			local fresh = nil ---@type yt.Format?
 			local freshErr = nil ---@type string?
+			local freshKind = nil ---@type yt.ErrorKind?
 			local foundIndex = nil ---@type number?
 			if urlsUsedForClient < 2 then
-				fresh, freshErr = refetch(clientIndex)
+				fresh, freshErr, freshKind = refetch(clientIndex)
 				if fresh ~= nil then foundIndex = clientIndex end
 			end
 			if fresh == nil then
 				if freshErr ~= nil then failures[#failures + 1] = freshErr end
+				if freshKind ~= nil and freshKind ~= "unknown" then lastKind = freshKind end
 				local index = clientIndex + 1
 				while index <= #Innertube.clients do
-					fresh, freshErr = refetch(index)
+					fresh, freshErr, freshKind = refetch(index)
 					if fresh ~= nil then
 						foundIndex = index
 						break
 					end
 					if freshErr ~= nil then failures[#failures + 1] = freshErr end
+					if freshKind ~= nil and freshKind ~= "unknown" then lastKind = freshKind end
 					index += 1
 				end
 			end
 			if fresh == nil or foundIndex == nil then
 				cleanup()
-				return false, failureMessage(err)
+				return false, failureMessage(err), lastKind or "unknown"
 			end
 			local oldFormat = currentFormat
 			currentFormat = fresh
@@ -527,7 +578,7 @@ function Downloader:download(format, path, onProgress)
 			restartedCurrentFormat = true
 		else
 			cleanup()
-			return false, failureMessage(err)
+			return false, failureMessage(err), lastKind or httpErrorKind(err)
 		end
 	end
 
@@ -539,15 +590,15 @@ function Downloader:download(format, path, onProgress)
 	end
 	if not remuxed then
 		cleanup()
-		return false, remuxErr or "could not remux the audio"
+		return false, remuxErr or "could not remux the audio", "unknown"
 	end
 
 	fs.delete(rawPath)
 	if not fs.move(part, path) then
 		fs.delete(part)
-		return false, "could not move the download to " .. path
+		return false, "could not move the download to " .. path, "unknown"
 	end
-	return true
+	return true, nil, nil
 end
 
 --- `info`, `bestAudio` and `download` in one: the best audio of `input` saved as
@@ -560,17 +611,18 @@ end
 ---@return string? err
 ---@return yt.Info? info
 ---@return yt.Format? format
+---@return yt.ErrorKind? kind
 function Downloader:downloadAudio(input, dir, container, onProgress)
-	local info, err = self:info(input)
-	if info == nil then return nil, err end
+	local info, err, kind = self:info(input)
+	if info == nil then return nil, err, nil, nil, kind end
 	local format = yt.bestAudio(info, container)
-	if format == nil then return nil, "no audio format", info end
+	if format == nil then return nil, "no audio format", info, nil, "unknown" end
 
 	local extension = format.container == "m4a" and "m4a" or "opus"
 	local out = dir .. "/" .. info.id .. "." .. extension
-	local ok, downloadErr = self:download(format, out, onProgress)
-	if not ok then return nil, downloadErr, info, format end
-	return out, nil, info, format
+	local ok, downloadErr, downloadKind = self:download(format, out, onProgress)
+	if not ok then return nil, downloadErr, info, format, downloadKind or kind end
+	return out, nil, info, format, nil
 end
 
 --- Downloads a thumbnail image to `path`. The caller crops or otherwise prepares it.

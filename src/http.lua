@@ -10,9 +10,13 @@ local fs = require("fs")
 local Http = {}
 
 -- YouTube serves a media file in pieces: a request for more than about 10 MiB at once is cut off
--- or throttled, so a download asks for this much at a time with the `range` query parameter.
+-- or throttled, so a download asks for this much at a time with the `range` query parameter. The
+-- pieces stay this large because every extra request to googlevideo invites throttling and 403s.
 local CHUNK = 10 * 1024 * 1024
 local TIMEOUT = 60
+-- Progress inside a piece comes from libcurl's transfer-info callback, which fires on every read;
+-- reporting each one would flood the caller, so a report waits for this many new bytes.
+local PROGRESS_STEP = 64 * 1024
 
 jit.off(curl.request)
 
@@ -33,11 +37,14 @@ end
 ---@param url string
 ---@param headers table<string, string>?
 ---@param body string?
+---@param progress curl.CurlProgressCallback?
 ---@return string? body
 ---@return string? err
 ---@return number? status
-local function send(method, url, headers, body)
-	local res, err = curl.request({ url = url, method = method, headers = headers, body = body, timeout = TIMEOUT })
+local function send(method, url, headers, body, progress)
+	local res, err = curl.request({
+		url = url, method = method, headers = headers, body = body, timeout = TIMEOUT, progress = progress
+	})
 	if res == nil then return nil, err or "request failed", nil end
 	if res.status < 200 or res.status >= 300 then return nil, "HTTP " .. res.status .. " from " .. url, res.status end
 	return res.body, nil, res.status
@@ -101,12 +108,31 @@ function Http.downloadTo(url, path, headers, total, onProgress, opts)
 		return false, err, status, received
 	end
 
+	-- An error raised by `onProgress` (a cancel) must not unwind through libcurl's C frames, so the
+	-- callback catches it, aborts the transfer, and it is raised again once `send` has returned.
+	local progressErr
+	local reported = received
+	---@type curl.CurlProgressCallback?
+	local progress
+	if onProgress ~= nil then
+		progress = function(_, dlnow)
+			local now = received + dlnow
+			if now - reported < PROGRESS_STEP then return false end
+			reported = now
+			local called, err = pcall(onProgress, now, total)
+			if called then return false end
+			progressErr = err
+			return true
+		end
+	end
+
 	local ok, completed, failed, failedStatus, failedReceived = pcall(function()
 		while total == nil or received < total do
 			local last = received + CHUNK - 1
 			if total ~= nil and last >= total then last = total - 1 end
 			local sep = url:find("?", 1, true) and "&" or "?"
-			local body, err, status = send("GET", url .. sep .. "range=" .. received .. "-" .. last, headers)
+			local body, err, status = send("GET", url .. sep .. "range=" .. received .. "-" .. last, headers, nil, progress)
+			if progressErr ~= nil then error(progressErr, 0) end
 			if body == nil then return fail(err, status) end
 			if total ~= nil and #body ~= last - received + 1 then
 				return fail(string.format("expected %d bytes at %d, got %d", last - received + 1, received, #body), nil)
@@ -115,7 +141,10 @@ function Http.downloadTo(url, path, headers, total, onProgress, opts)
 			local wrote, writeErr = file:write(body)
 			if not wrote then return fail(writeErr or "could not write the download") end
 			received = received + #body
-			if onProgress ~= nil then onProgress(received, total) end
+			if onProgress ~= nil and received > reported then
+				reported = received
+				onProgress(received, total)
+			end
 			if total == nil and #body < CHUNK then break end
 		end
 		return true

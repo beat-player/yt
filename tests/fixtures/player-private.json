@@ -1,0 +1,10 @@
+{
+  "trackingParams": "CAAQu2kiEwj61biY7eKYAxXVTEwIHaVwJUjKAQS6rY8n",
+  "playabilityStatus": {
+    "reason": "Please sign in",
+    "status": "LOGIN_REQUIRED",
+    "messages": [
+      "This is a private video. Please sign in to verify that you may see it."
+    ]
+  }
+}

@@ -92,6 +92,23 @@ test.it("parses playlist pages, continuations and album headers", function()
 	test.equal(yt.playlistId("https://example.com/"), nil)
 end)
 
+-- Recorded player responses (visionos client): HtVdAasjOgU is age-gated, 13nR-KvxXU8 private,
+-- EHdNOey7cmU "not available" and aaaaaaaaaaa does not exist. The bot check could not be
+-- triggered on demand; its fixture has the wording YouTube sends when it asks for a sign-in.
+test.it("classifies why a player response refuses to play", function()
+	for name, kind in pairs({
+		["player-age-restricted.json"] = "age_restricted",
+		["player-private.json"] = "private",
+		["player-unavailable.json"] = "unavailable",
+		["player-not-available.json"] = "unavailable",
+		["player-bot-check.json"] = "bot_check"
+	}) do
+		test.equal(Innertube.playabilityKind(fixtureJson(name).playabilityStatus), kind)
+	end
+	test.equal(Innertube.playabilityKind(fixtureJson("player-metadata.json").playabilityStatus or {}), nil)
+	test.equal(Innertube.playabilityKind({ status = "OK" }), nil)
+end)
+
 test.it("extracts description, channel, thumbnail, upload date and music metadata", function()
 	local fields = Innertube.parseVideoInfo(fixtureJson("player-music.json"))
 	test.equal(fields.title, "Daisy")

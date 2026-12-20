@@ -112,8 +112,14 @@ end
 ---@class yt.Microformat
 ---@field playerMicroformatRenderer { uploadDate: string?, publishDate: string? }?
 
+---@class yt.Playability
+---@field status string?
+---@field reason string?
+---@field messages string[]?
+---@field desktopLegacyAgeGateReason number?
+
 ---@class yt.PlayerResponse
----@field playabilityStatus { status: string?, reason: string? }?
+---@field playabilityStatus yt.Playability?
 ---@field streamingData { adaptiveFormats: yt.ApiFormat[]? }?
 ---@field videoDetails {
 ---	title: string?,
@@ -148,6 +154,7 @@ end
 ---@field channel string
 ---@field duration number?
 ---@field index number
+---@field errorKind yt.ErrorKind?
 
 ---@class yt.PlaylistPage
 ---@field id string?
@@ -156,6 +163,30 @@ end
 ---@field thumbnail string?
 ---@field items yt.PlaylistItem[]
 ---@field continuation string?
+
+---@alias yt.ErrorKind "age_restricted"|"bot_check"|"unavailable"|"private"|"http"|"unknown"
+
+--- The structured kind of a player response's refusal, or nil when it can play. YouTube words the
+--- same status differently per client: an age gate and the bot check are both LOGIN_REQUIRED, and
+--- a private video answers "Please sign in" with the reason only in `messages`.
+---@param playability yt.Playability
+---@return yt.ErrorKind? kind
+function Innertube.playabilityKind(playability)
+	local status = playability.status
+	if status == nil or status == "OK" then return nil end
+	local text = (playability.reason or ""):lower()
+	for _, message in ipairs(playability.messages or {}) do
+		text = text .. " " .. message:lower()
+	end
+	if playability.desktopLegacyAgeGateReason ~= nil or status == "AGE_CHECK_REQUIRED"
+		or status == "AGE_VERIFICATION_REQUIRED" or text:find("confirm your age", 1, true) ~= nil
+		or text:find("age-restricted", 1, true) ~= nil or text:find("inappropriate for some users", 1, true) ~= nil then
+		return "age_restricted"
+	end
+	if text:find("not a bot", 1, true) ~= nil then return "bot_check" end
+	if text:find("private video", 1, true) ~= nil then return "private" end
+	return "unavailable"
+end
 
 ---@class yt.Music
 ---@field title string
@@ -548,7 +579,10 @@ local function parsePlaylistVideo(renderer, fallbackIndex)
 		title = textOf(renderer.title) or "",
 		channel = textOf(renderer.shortBylineText) or textOf(renderer.longBylineText) or "",
 		duration = duration,
-		index = tonumber(index) or fallbackIndex
+		index = tonumber(index) or fallbackIndex,
+		-- The browse response flags removed and private rows but carries nothing about age gates;
+		-- those only show up in a player request (see `Downloader:availability`).
+		errorKind = renderer.isPlayable == false and "unavailable" or nil
 	}
 end
 

@@ -24,6 +24,8 @@ assert(dl:download(format, "zoo.opus", function(received, total) end))
 
 Every call blocks, so run it off your UI thread.
 
+When a video can't be fetched, `info`, `download` and `downloadAudio` also return why as a kind after the error message: `"age_restricted"`, `"private"`, `"unavailable"`, `"bot_check"` (YouTube asking to sign in to prove you're not a bot), `"http"` (an HTTP error status; a rate limit says `HTTP 429` in the message) or `"unknown"`. `dl:availability(id)` asks the same with a single player request, without solving anything, and returns `"ok"` or one of those kinds.
+
 ### Command line
 
 ```sh
