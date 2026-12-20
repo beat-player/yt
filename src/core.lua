@@ -75,6 +75,7 @@ local yt = {}
 
 ---@class yt.Options
 ---@field cacheDir string? # Where solved players are kept between runs; memory only without one
+---@field tempDir string? # Where raw streams are downloaded before remuxing; beside the destination without one
 
 ---@class yt.FormatSource
 ---@field id string # Video id to refresh the player response for
@@ -85,6 +86,7 @@ local yt = {}
 ---@field solver yt.Solver
 ---@field visitor string?
 ---@field sources table<yt.Format, yt.FormatSource>
+---@field tempDir string?
 ---@field info fun(self: yt.Downloader, input: string): yt.Info?, string?
 ---@field download fun(self: yt.Downloader, format: yt.Format, path: string, onProgress: fun(received: number, total: number?)?): boolean, string?
 ---@field downloadAudio fun(self: yt.Downloader, input: string, dir: string, container: string?, onProgress: fun(received: number, total: number?)?): string?, string?, yt.Info?, yt.Format?
@@ -99,7 +101,7 @@ Downloader.__index = Downloader
 ---@return yt.Downloader
 function yt.new(opts)
 	opts = opts or {}
-	return setmetatable({ solver = Solver.new(opts.cacheDir), visitor = nil, sources = {} }, Downloader)
+	return setmetatable({ solver = Solver.new(opts.cacheDir), visitor = nil, sources = {}, tempDir = opts.tempDir }, Downloader)
 end
 
 --- The 11-character id in a watch, share, shorts, embed or music URL, or an id on its own.
@@ -382,6 +384,14 @@ function Downloader:download(format, path, onProgress)
 
 	local isMp4 = format.container == "m4a"
 	local rawPath = hiddenDownloadPath(path, "raw", isMp4 and ".m4a" or ".webm")
+	-- Android's scoped storage refuses a file in a shared Music folder whose extension is not an
+	-- audio type, and `.webm` is video: the raw stream goes to a private folder when there is one,
+	-- so only the remuxed audio file is ever created beside `path`.
+	local tempDir = self.tempDir
+	if tempDir ~= nil and tempDir ~= "" then
+		fs.mkdirAll(tempDir)
+		rawPath = tempDir .. "/" .. (rawPath:match("[^/\\]+$") or rawPath)
+	end
 	local part = Http.partialPath(path)
 	local source = self.sources[format]
 
