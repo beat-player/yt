@@ -68,6 +68,23 @@ Innertube.metadataClient = {
 	}
 }
 
+-- YouTube puts a share of visitor sessions in an experiment whose stream URLs serve only about the
+-- first MiB without a PO token and answer every later byte with HTTP 403; the experiment id rides
+-- in the URL's `fexp` list. A fresh visitor id usually lands outside it.
+local PO_TOKEN_EXPERIMENT = "52227522"
+
+--- Whether a stream URL comes from a session that needs a PO token for anything past its first MiB.
+---@param url string
+---@return boolean
+function Innertube.needsPoToken(url)
+	local fexp = url:match("[?&]fexp=([^&]*)")
+	if fexp == nil then return false end
+	for id in fexp:gsub("%%2C", ","):gmatch("[^,]+") do
+		if id == PO_TOKEN_EXPERIMENT then return true end
+	end
+	return false
+end
+
 ---@param s string
 ---@return string
 local function urlDecode(s)

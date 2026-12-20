@@ -237,11 +237,53 @@ local function solveFormats(solver, player, raws)
 	return true
 end
 
+-- Fresh visitor sessions to try when YouTube puts one in its PO token experiment; about a quarter of
+-- new sessions land in it, so five in a row is rare.
+local VISITOR_ATTEMPTS = 5
+
 ---@param err string?
 ---@return yt.ErrorKind
 local function httpErrorKind(err)
 	if type(err) == "string" and err:find("HTTP ", 1, true) ~= nil then return "http" end
 	return "unknown"
+end
+
+--- `client`'s player response for `id` and its audio formats, challenges unsolved. A response from
+--- a visitor session in YouTube's PO token experiment is asked for again under a fresh visitor id.
+---@param self yt.Downloader
+---@param id string
+---@param client yt.Client
+---@param sts number?
+---@param attempt number
+---@return yt.PlayerResponse? response
+---@return yt.RawFormat[]? raws
+---@return string? err
+---@return yt.ErrorKind? kind
+local function playerFormats(self, id, client, sts, attempt)
+	local visitor, visitorErr = self:visitorData()
+	if visitor == nil then return nil, nil, visitorErr, httpErrorKind(visitorErr) end
+	local response, err = Innertube.player(client, id, visitor, sts)
+	if response == nil then return nil, nil, err, httpErrorKind(err) end
+
+	local playability = response.playabilityStatus or {}
+	local kind = Innertube.playabilityKind(playability)
+	if kind ~= nil then
+		return nil, nil, tostring(playability.status) .. ": " .. tostring(playability.reason), kind
+	end
+
+	local raws = audioFormats(response, client)
+	-- The experiment follows the visitor id, so every later video would get the same cut-off URLs
+	-- too: start a new visitor session. The last attempt's URLs are kept, since they still serve a
+	-- stream that fits in the first MiB.
+	if attempt < VISITOR_ATTEMPTS then
+		for _, raw in ipairs(raws) do
+			if Innertube.needsPoToken(raw.format.url) then
+				self.visitor = nil
+				return playerFormats(self, id, client, sts, attempt + 1)
+			end
+		end
+	end
+	return response, raws, nil, nil
 end
 
 --- Audio formats of one client for `id`, solving its URL challenges. Registers each format so
@@ -256,21 +298,11 @@ end
 function Downloader:formatsFromClient(id, client, clientIndex)
 	local player, err
 	if client.js then player, err = self.solver:player() end
+	if client.js and player == nil then return nil, nil, err, httpErrorKind(err) end
 
-	---@type yt.PlayerResponse?
-	local response
-	if not client.js or player ~= nil then
-		response, err = Innertube.player(client, id, self.visitor --[[@as string]], player and player.sts)
-	end
-	if response == nil then return nil, nil, err, httpErrorKind(err) end
+	local response, raws, responseErr, kind = playerFormats(self, id, client, player and player.sts, 1)
+	if response == nil or raws == nil then return nil, nil, responseErr, kind end
 
-	local playability = response.playabilityStatus or {}
-	local kind = Innertube.playabilityKind(playability)
-	if kind ~= nil then
-		return nil, nil, tostring(playability.status) .. ": " .. tostring(playability.reason), kind
-	end
-
-	local raws = audioFormats(response, client)
 	local ciphered = false
 	for _, raw in ipairs(raws) do ciphered = ciphered or raw.s ~= nil or raw.n ~= nil end
 
@@ -371,7 +403,9 @@ function Downloader:availability(input)
 	if id == nil then return "unknown", "not a YouTube video: " .. input end
 	local visitor, visitorErr = self:visitorData()
 	if visitor == nil then return httpErrorKind(visitorErr), visitorErr end
-	local response, err = Innertube.player(Innertube.clients[1], id, visitor)
+	local client = Innertube.clients[1]
+	if client == nil then return "unknown", "no YouTube client" end
+	local response, err = Innertube.player(client, id, visitor)
 	if response == nil then return httpErrorKind(err), err end
 	local playability = response.playabilityStatus or {}
 	local kind = Innertube.playabilityKind(playability)

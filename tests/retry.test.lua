@@ -224,3 +224,52 @@ test.it("appends a resumed download from the bytes already written", function()
 	test.equal(content, "helloworld")
 	test.truthy(seenUrl ~= nil and seenUrl:find("range=5%-9", 1))
 end)
+
+test.it("starts a new visitor session when YouTube puts the first one in its PO token experiment", function()
+	local visitors = {} ---@type string[]
+	local playerVisitors = {} ---@type string[]
+	local handler = function(opts)
+		local url = opts.url or ""
+		if url:find("/sw.js_data", 1, true) then
+			local visitor = "VISITOR" .. (#visitors + 1)
+			visitors[#visitors + 1] = visitor
+			local body = ")]}'\n[[0,0,[[[0,0,0,0,0,0,0,0,0,0,0,0,0,\"" .. visitor .. "\"]]]]]"
+			return { status = 200, body = body, contentType = "application/json", totalTime = 0 }
+		elseif url:find("/youtubei/v1/player", 1, true) then
+			local visitor = opts.headers["X-Goog-Visitor-Id"]
+			playerVisitors[#playerVisitors + 1] = visitor
+			-- The real list is comma-separated and URL-encoded, the experiment among others.
+			local fexp = visitor == "VISITOR1" and "51552689%2C52227522%2C51565116" or "51552689%2C51565116"
+			local response = {
+				playabilityStatus = { status = "OK" },
+				videoDetails = { title = "T", author = "A", lengthSeconds = "1", shortDescription = "D" },
+				microformat = { playerMicroformatRenderer = { uploadDate = "2020-01-01T00:00:00Z" } },
+				streamingData = {
+					adaptiveFormats = {
+						{
+							itag = 251,
+							mimeType = 'audio/webm; codecs="opus"',
+							bitrate = 100000,
+							contentLength = "10",
+							url = "https://media.test/a?fexp=" .. fexp .. "&c=VISIONOS"
+						}
+					}
+				}
+			}
+			return { status = 200, body = json.encode(response), contentType = "application/json", totalTime = 0 }
+		end
+		error("unexpected request: " .. url)
+	end
+	local clean, fakeErr = withFakes(handler, function()
+		local dl = yt.new()
+		local info = assert(dl:info("jNQXAC9IVRw"))
+		test.equal(dl.visitor, "VISITOR2")
+		test.falsy(Innertube.needsPoToken(assert(info.formats[1]).url))
+		test.truthy(Innertube.needsPoToken("https://media.test/a?fexp=51552689%2C52227522&c=VISIONOS"))
+		test.falsy(Innertube.needsPoToken("https://media.test/a?fexp=152227522&c=VISIONOS"))
+		assert(dl:info("jNQXAC9IVRw"))
+		test.equal(#visitors, 2)
+		test.equal(table.concat(playerVisitors, ","), "VISITOR1,VISITOR2,VISITOR2")
+	end)
+	test.truthy(clean, fakeErr)
+end)
