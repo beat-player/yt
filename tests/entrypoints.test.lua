@@ -85,6 +85,7 @@ test.skipIf(onGithub)("downloads through the Lua API", function()
 	local dl = yt.new()
 	local info, err = dl:info("https://www.youtube.com/watch?v=" .. VIDEO)
 	test.truthy(info, tostring(err))
+	if info == nil then return end
 	test.equal(info.id, VIDEO)
 	test.greater(#info.formats, 0)
 
@@ -94,7 +95,9 @@ test.skipIf(onGithub)("downloads through the Lua API", function()
 	---@cast file string
 	---@cast format yt.Format
 	test.equal(format.container, "webm")
-	test.equal(size(file), format.size)
+	test.truthy(file:match("%.opus$"), "Opus downloads are saved with an .opus extension: " .. tostring(file))
+	local content = fs.read(file) or ""
+	test.equal(content:sub(1, 4), "OggS", "Opus downloads are remuxed to Ogg")
 end)
 
 test.skipIf(onGithub)("downloads through a compiled command line", function()

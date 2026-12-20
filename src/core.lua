@@ -10,6 +10,9 @@
 local Http = require("yt.http")
 local Innertube = require("yt.innertube")
 local Solver = require("yt.solver")
+local Mp4 = require("yt.mp4")
+local Ogg = require("yt.ogg")
+local fs = require("fs")
 local ffi = require("ffi")
 
 if jit.os == "Windows" then
@@ -45,9 +48,30 @@ local yt = {}
 ---@field id string
 ---@field title string?
 ---@field author string?
+---@field channel string? # The uploader's channel name
 ---@field duration number? # Seconds
+---@field description string?
+---@field uploadDate string? # YYYY-MM-DD when known
+---@field thumbnail string? # Largest offered thumbnail URL
+---@field music yt.Music? # Set for YouTube's auto-generated music uploads
 ---@field client string # Which innertube client the formats came from
 ---@field formats yt.Format[] # Audio only
+
+---@class yt.SearchOptions
+---@field kind "video"|"playlist"? # Filter; nil searches everything and keeps rendered videos/playlists
+---@field limit number? # Maximum items to return; defaults to 20
+---@field continuation string? # From a previous `search` result
+
+---@class yt.SearchResult
+---@field items yt.SearchItem[]
+---@field continuation string? # Token for the next page, when there is one
+
+---@class yt.Playlist
+---@field id string
+---@field title string
+---@field channel string
+---@field thumbnail string?
+---@field items yt.PlaylistItem[]
 
 ---@class yt.Options
 ---@field cacheDir string? # Where solved players are kept between runs; memory only without one
@@ -55,6 +79,13 @@ local yt = {}
 ---@class yt.Downloader
 ---@field solver yt.Solver
 ---@field visitor string?
+---@field info fun(self: yt.Downloader, input: string): yt.Info?, string?
+---@field download fun(self: yt.Downloader, format: yt.Format, path: string, onProgress: fun(received: number, total: number?)?): boolean, string?
+---@field downloadAudio fun(self: yt.Downloader, input: string, dir: string, container: string?, onProgress: fun(received: number, total: number?)?): string?, string?, yt.Info?, yt.Format?
+---@field search fun(self: yt.Downloader, query: string, opts: yt.SearchOptions?): yt.SearchResult?, string?
+---@field playlist fun(self: yt.Downloader, input: string): yt.Playlist?, string?
+---@field thumbnail fun(self: yt.Downloader, url: string, path: string): boolean, string?
+---@field close fun(self: yt.Downloader)
 local Downloader = {}
 Downloader.__index = Downloader
 
@@ -83,6 +114,16 @@ function yt.videoId(input)
 		local match = input:match(pattern) --[[@as string?]]
 		if match ~= nil and #match == 11 then return match end
 	end
+	return nil
+end
+
+--- The playlist id in a playlist or watch URL's `list` parameter, or an id on its own.
+---@param input string
+---@return string?
+function yt.playlistId(input)
+	local list = input:match("[?&]list=([%w_-]+)") or input:match("/playlist/([%w_-]+)")
+	if list ~= nil then return list end
+	if input:match("^[%w_-]+$") then return input end
 	return nil
 end
 
@@ -232,7 +273,21 @@ function Downloader:info(input)
 				end
 
 				if ok then
-					local details = response.videoDetails or {}
+					local fields = Innertube.parseVideoInfo(response)
+					if fields.uploadDate == nil or fields.title == nil or fields.author == nil or fields.description == nil then
+						local metadata = Innertube.metadata(id, self.visitor --[[@as string]] )
+						if metadata ~= nil then
+							local extra = Innertube.parseVideoInfo(metadata)
+							fields.title = fields.title or extra.title
+							fields.author = fields.author or extra.author
+							fields.channel = fields.channel or extra.channel
+							fields.description = fields.description or extra.description
+							fields.uploadDate = fields.uploadDate or extra.uploadDate
+							fields.thumbnail = fields.thumbnail or extra.thumbnail
+							fields.music = fields.music or extra.music
+							fields.duration = fields.duration or extra.duration
+						end
+					end
 					local formats = {}
 					local availableAt = os.time() + 1 + Innertube.adWait(response)
 					for i, raw in ipairs(raws) do
@@ -241,9 +296,14 @@ function Downloader:info(input)
 					end
 					return {
 						id = id,
-						title = details.title,
-						author = details.author,
-						duration = tonumber(details.lengthSeconds),
+						title = fields.title,
+						author = fields.author,
+						channel = fields.channel,
+						duration = fields.duration,
+						description = fields.description,
+						uploadDate = fields.uploadDate,
+						thumbnail = fields.thumbnail,
+						music = fields.music,
 						client = client.key,
 						formats = formats
 					}
@@ -274,8 +334,24 @@ function yt.bestAudio(info, container)
 	return best
 end
 
---- Downloads `format` to `path`. Nothing is left at `path` unless the whole stream arrived. Waits
---- first when the format is not available yet.
+--- A hidden temporary name next to `path` for the raw download a remuxer reads: `tag` sits before
+--- the media extension, which Android's scoped storage requires the shared folder to accept.
+---@param path string
+---@param tag string
+---@param extension string
+---@return string
+local function hiddenDownloadPath(path, tag, extension)
+	local dir, base = path:match("^(.*[/\\])([^/\\]+)$")
+	if dir == nil then dir, base = "", path end
+	local stem, ext = base:match("^(.+)(%.[^%.]+)$")
+	if stem == nil or stem == "" then stem, ext = base, "" end
+	if extension ~= nil then ext = extension end
+	return dir .. "." .. stem .. "." .. tag .. ext
+end
+
+--- Downloads `format` and remuxes it into `path`: AAC becomes a progressive MP4 and Opus becomes
+--- Ogg Opus (so an Opus path should end in `.opus`). Nothing is left at `path` unless the whole
+--- stream arrived and remuxed. Waits first when the format is not available yet.
 ---@param format yt.Format
 ---@param path string
 ---@param onProgress fun(received: number, total: number?)?
@@ -284,11 +360,41 @@ end
 function Downloader:download(format, path, onProgress)
 	local wait = format.availableAt - os.time()
 	if wait > 0 then sleep(wait) end
-	return Http.download(format.url, path, { ["User-Agent"] = format.userAgent }, format.size, onProgress)
+
+	local isMp4 = format.container == "m4a"
+	local rawPath = hiddenDownloadPath(path, "raw", isMp4 and ".m4a" or ".webm")
+	local part = Http.partialPath(path)
+	local ok, err = Http.downloadTo(
+		format.url,
+		rawPath,
+		{ ["User-Agent"] = format.userAgent },
+		format.size,
+		onProgress
+	)
+	if not ok then return false, err end
+
+	local remuxed, remuxErr
+	if isMp4 then
+		remuxed, remuxErr = Mp4.remux(rawPath, part)
+	else
+		remuxed, remuxErr = Ogg.fromWebm(rawPath, part)
+	end
+	if not remuxed then
+		fs.delete(rawPath)
+		fs.delete(part)
+		return false, remuxErr or "could not remux the audio"
+	end
+
+	fs.delete(rawPath)
+	if not fs.move(part, path) then
+		fs.delete(part)
+		return false, "could not move the download to " .. path
+	end
+	return true
 end
 
 --- `info`, `bestAudio` and `download` in one: the best audio of `input` saved as
---- `<dir>/<id>.<container>`.
+--- `<dir>/<id>.m4a` (AAC) or `<dir>/<id>.opus` (Opus).
 ---@param input string # A URL or a video id
 ---@param dir string
 ---@param container string? # Preferred container, see `yt.bestAudio`
@@ -303,10 +409,145 @@ function Downloader:downloadAudio(input, dir, container, onProgress)
 	local format = yt.bestAudio(info, container)
 	if format == nil then return nil, "no audio format", info end
 
-	local out = dir .. "/" .. info.id .. "." .. format.container
+	local extension = format.container == "m4a" and "m4a" or "opus"
+	local out = dir .. "/" .. info.id .. "." .. extension
 	local ok, downloadErr = self:download(format, out, onProgress)
 	if not ok then return nil, downloadErr, info, format end
 	return out, nil, info, format
+end
+
+--- Downloads a thumbnail image to `path`. The caller crops or otherwise prepares it.
+---@param url string
+---@param path string
+---@return boolean ok
+---@return string? err
+function yt.thumbnail(url, path)
+	if type(url) ~= "string" or url == "" then return false, "no thumbnail URL" end
+	local client = Innertube.clients[1]
+	if client == nil then return false, "no YouTube client" end
+	return Http.download(url, path, { ["User-Agent"] = client.context.userAgent })
+end
+
+---@param url string
+---@param path string
+---@return boolean ok
+---@return string? err
+function Downloader:thumbnail(url, path)
+	return yt.thumbnail(url, path)
+end
+
+---@return string? visitor
+---@return string? err
+function Downloader:visitorData()
+	if self.visitor == nil then
+		local visitor, err = Innertube.visitorData()
+		if visitor == nil then return nil, err end
+		self.visitor = visitor
+	end
+	return self.visitor
+end
+
+local SEARCH_PARAMS = {
+	video = "EgIQAQ%3D%3D",
+	playlist = "EgIQAw%3D%3D"
+}
+
+--- Searches YouTube for videos or playlists. `opts.continuation` fetches the next page from the
+--- `continuation` of a previous result. `opts.limit` (default 20) caps the number of items.
+---@param query string
+---@param opts yt.SearchOptions?
+---@return yt.SearchResult? result
+---@return string? err
+function Downloader:search(query, opts)
+	opts = opts or {}
+	local limit = opts.limit or 20
+	if limit < 1 then return nil, "search limit must be positive" end
+	local kind = opts.kind
+	if kind ~= nil and kind ~= "video" and kind ~= "playlist" then
+		return nil, "unknown search kind: " .. tostring(kind)
+	end
+	if opts.continuation == nil and (type(query) ~= "string" or query == "") then
+		return nil, "search query is required"
+	end
+
+	local visitor, visitorErr = self:visitorData()
+	if visitor == nil then return nil, visitorErr end
+	local client = Innertube.clients[1]
+	if client == nil then return nil, "no YouTube client" end
+	local items = {} ---@type yt.SearchItem[]
+	local continuation = opts.continuation
+	local first = true
+	local seen = {} ---@type table<string, boolean>
+
+	while true do
+		local response, responseErr
+		if first and continuation == nil then
+			local params = nil ---@type string?
+			if kind ~= nil then params = SEARCH_PARAMS[kind] end
+			response, responseErr = Innertube.search(client, query, params, nil, visitor)
+		else
+			response, responseErr = Innertube.search(client, nil, nil, continuation, visitor)
+		end
+		if response == nil then return nil, responseErr end
+		local page, pageErr = Innertube.parseSearch(response)
+		if page == nil then return nil, pageErr end
+		for _, item in ipairs(page.items) do
+			if #items >= limit then break end
+			items[#items + 1] = item
+		end
+		continuation = page.continuation
+		first = false
+		if #items >= limit or continuation == nil then break end
+		if seen[continuation] then break end
+		seen[continuation] = true
+	end
+	return { items = items, continuation = continuation }
+end
+
+--- Lists every video in a playlist (all pages), from a playlist URL or id.
+---@param input string
+---@return yt.Playlist? playlist
+---@return string? err
+function Downloader:playlist(input)
+	local id = yt.playlistId(input)
+	if id == nil then return nil, "not a YouTube playlist: " .. input end
+
+	local visitor, visitorErr = self:visitorData()
+	if visitor == nil then return nil, visitorErr end
+	local client = Innertube.clients[1]
+	if client == nil then return nil, "no YouTube client" end
+	local items = {} ---@type yt.PlaylistItem[]
+	local header = nil ---@type yt.PlaylistPage?
+	local continuation = nil ---@type string?
+	local first = true
+	local seen = {} ---@type table<string, boolean>
+	local browseId = "VL" .. id
+
+	while true do
+		local response, responseErr
+		if first then
+			response, responseErr = Innertube.browse(client, browseId, nil, visitor)
+		else
+			response, responseErr = Innertube.browse(client, nil, continuation, visitor)
+		end
+		if response == nil then return nil, responseErr end
+		local page, pageErr = Innertube.parsePlaylistPage(response)
+		if page == nil then return nil, pageErr end
+		if first then header = page end
+		for _, item in ipairs(page.items) do items[#items + 1] = item end
+		continuation = page.continuation
+		first = false
+		if continuation == nil or seen[continuation] then break end
+		seen[continuation] = true
+	end
+
+	return {
+		id = (header and header.id) or id,
+		title = (header and header.title) or "",
+		channel = (header and header.channel) or "",
+		thumbnail = header and header.thumbnail or nil,
+		items = items
+	}
 end
 
 function Downloader:close()

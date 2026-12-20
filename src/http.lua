@@ -60,10 +60,9 @@ function Http.post(url, body, headers)
 	return send("POST", url, headers, body)
 end
 
---- Downloads `url` to `path` in `CHUNK`-sized ranges. The bytes go to the hidden temporary file
---- `Http.partialPath(path)`, which is moved into place only once every range has arrived. `total`
---- is the size YouTube reported, when it did; without one the download stops at the first short
---- range.
+--- Downloads `url` in `CHUNK`-sized ranges into `path`, leaving no file at `path` when a range
+--- fails. `total` is the size the server reported, when it did; without one the download stops at
+--- the first short range.
 ---@param url string
 ---@param path string
 ---@param headers table<string, string>?
@@ -71,9 +70,8 @@ end
 ---@param onProgress fun(received: number, total: number?)?
 ---@return boolean ok
 ---@return string? err
-function Http.download(url, path, headers, total, onProgress)
-	local part = Http.partialPath(path)
-	local file, openErr = io.open(part, "wb")
+function Http.downloadTo(url, path, headers, total, onProgress)
+	local file, openErr = io.open(path, "wb")
 	if file == nil then return false, openErr end
 
 	local open = true
@@ -84,7 +82,7 @@ function Http.download(url, path, headers, total, onProgress)
 	end
 	local function fail(err)
 		closeFile()
-		fs.delete(part)
+		fs.delete(path)
 		return false, err
 	end
 
@@ -110,16 +108,33 @@ function Http.download(url, path, headers, total, onProgress)
 	end)
 	if not ok then
 		closeFile()
-		fs.delete(part)
+		fs.delete(path)
 		error(completed, 0)
 	end
 	if not completed then return false, failed end
 
 	local closed, closeErr = closeFile()
 	if not closed then
-		fs.delete(part)
+		fs.delete(path)
 		return false, closeErr or "could not finish writing the download"
 	end
+	return true
+end
+jit.off(Http.downloadTo)
+
+--- Downloads `url` to `path` through the hidden temporary file `Http.partialPath(path)`, which
+--- is moved into place only once every range has arrived.
+---@param url string
+---@param path string
+---@param headers table<string, string>?
+---@param total number?
+---@param onProgress fun(received: number, total: number?)?
+---@return boolean ok
+---@return string? err
+function Http.download(url, path, headers, total, onProgress)
+	local part = Http.partialPath(path)
+	local ok, err = Http.downloadTo(url, part, headers, total, onProgress)
+	if not ok then return false, err end
 	if not fs.move(part, path) then
 		fs.delete(part)
 		return false, "could not move the download to " .. path

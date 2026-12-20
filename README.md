@@ -17,9 +17,9 @@ local dl = yt.new({ cacheDir = "cache" }) -- cacheDir is optional; it keeps solv
 local path, err = dl:downloadAudio("https://youtu.be/jNQXAC9IVRw", "music")
 
 -- or step by step
-local info = assert(dl:info("jNQXAC9IVRw")) -- id, title, author, duration, formats
+local info = assert(dl:info("jNQXAC9IVRw")) -- id, title, channel, description, uploadDate, thumbnail, music, formats
 local format = yt.bestAudio(info, "webm") -- "webm" (Opus) or "m4a" (AAC)
-assert(dl:download(format, "zoo.webm", function(received, total) end))
+assert(dl:download(format, "zoo.opus", function(received, total) end))
 ```
 
 Every call blocks, so run it off your UI thread.
